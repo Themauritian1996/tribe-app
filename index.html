@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="fr-CA">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+<meta name="theme-color" content="#FFEDE5" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#17141F" media="(prefers-color-scheme: dark)">
+<meta name="description" content="Tribe : l'app tout-en-un de la famille — suivi des enfants de la grossesse à 18 ans, agenda partagé, défis, souvenirs.">
+<title>Tribe</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon-192.png">
+<link rel="apple-touch-icon" href="icon-192.png">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Fredoka:wght@400;500;600;700&family=Figtree:wght@400;500;600;700&family=Outfit:wght@400;500;600;700&display=swap">
+<link rel="stylesheet" href="css/app.css?v=c9e021bc">
+</head>
+<body>
+<div class="deco" id="deco" aria-hidden="true"></div>
+<div class="app">
+  <aside class="side" aria-label="Navigation">
+    <div class="brand" id="brand"></div>
+    <nav class="navlist" id="sidenav"></nav>
+    <div style="margin-top:auto" class="stack" id="sidefoot"></div>
+  </aside>
+  <main class="main" id="main"></main>
+  <nav class="bottom" id="bottomnav" aria-label="Navigation"></nav>
+</div>
+<button class="fab" id="fab" type="button" hidden><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3c.6 4.2 2.8 6.4 7 7-4.2.6-6.4 2.8-7 7-.6-4.2-2.8-6.4-7-7 4.2-.6 6.4-2.8 7-7z"/><path d="M19 3v3M17.5 4.5h3"/></svg></button>
+<div id="layer"></div>
+<script>
+  /* point d'attache des comptes : complété par js/cloud.js si Firebase est configuré */
+  var Cloud = { configured:false, ready:false, user:null, mustLogin(){ return false; }, push(){}, canDrive(){ return false; } };
+</script>
+<script src="js/app.bundle.js?v=a30d493d"></script>
+<script src="firebase-config.js"></script>
+<script type="module" src="js/cloud.js?v=72d13110"></script>
+<script>
+if ("serviceWorker" in navigator && location.protocol === "https:" && !/localhost$/.test(location.hostname) && !window.Capacitor?.isNativePlatform?.()) {
+  window.addEventListener("load", () => navigator.serviceWorker.register("sw.js").catch(() => {}));
+}
+</script>
+</body>
+</html>
