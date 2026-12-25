@@ -7,16 +7,48 @@ const V = "11.10.0", B = `https://www.gstatic.com/firebasejs/${V}/`;
 const cfg = window.TRIBE_FIREBASE;
 const C = window.Cloud;
 if (cfg && cfg.apiKey){
-  const [{initializeApp}, A, F] = await Promise.all([import(B+"firebase-app.js"), import(B+"firebase-auth.js"), import(B+"firebase-firestore.js")]);
+  const [{initializeApp}, A, F, ST] = await Promise.all([
+    import(B+"firebase-app.js"), import(B+"firebase-auth.js"), import(B+"firebase-firestore.js"),
+    cfg.storageBucket ? import(B+"firebase-storage.js").catch(() => null) : Promise.resolve(null)
+  ]);
   const app = initializeApp(cfg);
   const auth = A.initializeAuth(app, {persistence:[A.indexedDBLocalPersistence, A.browserLocalPersistence], popupRedirectResolver:A.browserPopupRedirectResolver});
   let db;
   try { db = F.initializeFirestore(app, {localCache:F.persistentLocalCache({tabManager:F.persistentMultipleTabManager()})}); } catch(e){ db = F.getFirestore(app); }
-  const {doc, collection, setDoc, deleteDoc, getDoc, updateDoc, addDoc, onSnapshot, query, where, orderBy, limitToLast, deleteField, arrayUnion, serverTimestamp, writeBatch} = F;
+  const storage = ST && cfg.storageBucket ? (() => { try { return ST.getStorage(app); } catch(e){ return null; } })() : null;
+  let storageDisabled = !storage;
+  const storagePaths = new Map();
+  const {doc, collection, setDoc, deleteDoc, getDoc, getDocs, updateDoc, addDoc, onSnapshot, query, where, orderBy, limitToLast, deleteField, arrayUnion, serverTimestamp, writeBatch} = F;
   const DRIVE_SCOPE = "https://www.googleapis.com/auth/drive.file";
   const NativeAuth = Native.isApp ? window.Capacitor?.Plugins?.FirebaseAuthentication : null;
   let fid = null, role = "parent", purging = false, unsubs = [], groupUnsubs = {}, last = {}, pushing = false, pushAgain = false;
   C.configured = true;
+
+  /* Firebase Storage (photos hors Firestore) avec repli automatique transparent si Storage n'est pas encore activé */
+  async function uploadPhotoPayload(id, dataUrl){
+    if (!storage || storageDisabled || !fid) return {data:dataUrl};
+    const sp = `families/${fid}/photos/${id}.jpg`;
+    try {
+      await ST.uploadString(ST.ref(storage, sp), dataUrl, "data_url", {contentType:"image/jpeg", cacheControl:"public, max-age=31536000"});
+      const thumb = await shrinkImage(dataUrl, 280, 0.62);
+      storagePaths.set(id, sp);
+      return {storagePath:sp, thumb};
+    } catch(e){
+      console.warn("storage fallback -> firestore", e?.code || e?.message);
+      storageDisabled = true;
+      return {data:dataUrl};
+    }
+  }
+  async function downloadFromStorage(sp){
+    if (!storage || !sp) return null;
+    try {
+      const url = await ST.getDownloadURL(ST.ref(storage, sp));
+      const resp = await fetch(url);
+      if (!resp.ok) return null;
+      const blob = await resp.blob();
+      return await readFile(blob);
+    } catch(e){ return null; }
+  }
 
   /* Connexion Google directe (Google Identity Services) : évite la page firebaseapp.com,
      bloquée par le cloisonnement du stockage sur iPhone et dans les navigateurs intégrés. */
@@ -64,6 +96,60 @@ if (cfg && cfg.apiKey){
   };
   C.resetPass = async email => { try { await A.sendPasswordResetEmail(auth, email); toast(T("Courriel de réinitialisation envoyé")); } catch(e){ toast(authError(e)); } };
   C.logout = async () => { unsubs.forEach(u => u()); unsubs = []; Object.values(groupUnsubs).flat().forEach(u => u()); groupUnsubs = {}; fid = null; last = {}; try { if (NativeAuth) await NativeAuth.signOut(); } catch(e){} await A.signOut(auth); };
+  /* suppression complète du compte et des données cloud (Loi 25 / App Store) */
+  C.deleteAccount = async () => {
+    const u = auth.currentUser; if (!u) return;
+    const uid0 = u.uid, curFid = fid;
+    unsubs.forEach(fn => fn()); unsubs = [];
+    Object.values(groupUnsubs).flat().forEach(fn => fn()); groupUnsubs = {};
+    // 1. Quitter les groupes d'amis
+    for (const g of (S.groups || [])){ try { await updateDoc(doc(db, "groups", g.id), {memberIds:F.arrayRemove(uid0), [`members.${uid0}`]:deleteField(), [`avail.${uid0}`]:deleteField()}); } catch(e){} }
+    // 2. Retirer de la famille, ou tout supprimer si seul membre
+    if (curFid){
+      const famRef = doc(db, "families", curFid);
+      const fs = await getDoc(famRef).catch(() => null);
+      const fd = fs?.exists?.() ? fs.data() : null;
+      const others = (fd?.memberIds || []).filter(x => x !== uid0);
+      if (fd && !others.length && fd.roles?.[uid0] === "parent"){
+        const subCols = ["kids","logs","avail","photos","messages", ...COLS];
+        for (const col of subCols){
+          try {
+            const snap = await getDocs(collection(famRef, col));
+            const docs = snap.docs;
+            if (col === "photos" && storage && !storageDisabled){
+              for (const d0 of docs){ const sp = d0.data()?.storagePath; if (sp) ST.deleteObject(ST.ref(storage, sp)).catch(() => {}); }
+            }
+            for (let i = 0; i < docs.length; i += 350){
+              const wb = writeBatch(db);
+              docs.slice(i, i + 350).forEach(d0 => wb.delete(d0.ref));
+              await wb.commit();
+            }
+          } catch(e){}
+        }
+        try { await deleteDoc(famRef); } catch(e){}
+      } else if (fd && fd.roles?.[uid0] === "parent"){
+        const myM = Object.values(fd.members || {}).find(m => m.uid === uid0);
+        const upd = {memberIds:F.arrayRemove(uid0), [`roles.${uid0}`]:deleteField()};
+        if (myM) upd[`members.${myM.id}`] = deleteField();
+        try { await updateDoc(famRef, upd); } catch(e){}
+      }
+    }
+    // 3. Supprimer le document utilisateur et le compte Firebase Auth
+    try { await deleteDoc(doc(db, "users", uid0)); } catch(e){}
+    try {
+      await A.deleteUser(u);
+    } catch(e){
+      if (String(e?.code || "").includes("requires-recent-login")){
+        throw new Error(T("Par sécurité, déconnectez-vous puis reconnectez-vous juste avant de supprimer définitivement votre compte."));
+      }
+      throw e;
+    }
+    fid = null; last = {};
+    try { if (NativeAuth) await NativeAuth.signOut(); } catch(e){}
+    await StateDB.clear(); await PhotoDB.clear();
+    try { localStorage.removeItem(KEY); localStorage.removeItem(skipKey); localStorage.removeItem("tribe.join"); } catch(e){}
+    S = blankState(); normalize(); render();
+  };
   function authError(e){
     const c = e?.code || "";
     if (c.includes("invalid-credential") || c.includes("wrong-password") || c.includes("user-not-found")) return T("Courriel ou mot de passe incorrect");
@@ -98,13 +184,13 @@ if (cfg && cfg.apiKey){
     fid = ref.id; last = {}; await C.push(true);
     return ref.id;
   }
-  const rolesObj = () => Object.fromEntries(S.family.members.filter(m => m.uid).map(m => [m.uid, m.role === "enfant" ? "enfant" : "parent"]));
+  const rolesObj = () => Object.fromEntries(S.family.members.filter(m => m.uid).map(m => [m.uid, m.role === "enfant" ? "enfant" : m.role === "gardien" ? "gardien" : "parent"]));
   const membersObj = () => Object.fromEntries(S.family.members.map(m => [m.id, m]));
   const sharedSettings = () => ({features:S.settings.features, parental:{allow:S.settings.parental.allow, pin:S.settings.parental.pin}, appName:S.settings.appName, driveKeeper:S.settings.driveKeeper||null, threads:S.settings.threads||[]});
 
   /* ---------- envoi des changements (diff par document) ---------- */
   const J = o => JSON.stringify(o);
-  const COLS = ["events","memories","tasks","completions","rewards","redemptions","reviews","kidevents","stories","recipes"];
+  const COLS = ["events","memories","tasks","completions","rewards","redemptions","reviews","kidevents","stories","recipes","groceries"];
   C.push = async (force) => {
     if (!fid || !C.user) return;
     if (pushing){ pushAgain = true; return; }
@@ -137,14 +223,18 @@ if (cfg && cfg.apiKey){
       });
       // disponibilités (chacun la sienne ; les parents celles de tous)
       Object.entries(S.avail||{}).forEach(([mid, map]) => { if (isParent || mid === S.me) put(`families/${fid}/avail/${mid}`, {map}); });
-      // photos (image comprise, réduite)
-      for (const p of S.photos){ const path = `families/${fid}/photos/${p.id}`, k = J(p); if (!force && last[path] === k) continue; if (!isParent && p.by !== S.me) continue; let data = await PhotoDB.get(p.id, true); if (!data) continue; if (data.length > 900000) data = await shrinkImage(data, 1000, 0.7); last[path] = k; batch.push({path, data:{...p, data}}); }
+      // photos (Firebase Storage + miniature légère dans Firestore, ou repli base64 Firestore)
+      for (const p of S.photos){ const path = `families/${fid}/photos/${p.id}`, k = J(p); if (!force && last[path] === k) continue; if (!isParent && p.by !== S.me) continue; let data = await PhotoDB.get(p.id, true); if (!data) continue; if (data.length > 900000) data = await shrinkImage(data, 1000, 0.7); const payload = await uploadPhotoPayload(p.id, data); last[path] = k; batch.push({path, data:{...p, ...payload}}); }
       // images des souvenirs, spéciaux et histoires : même collection, marquées « blob » (pas dans l'album)
       const blobIds = new Set();
       S.memories.forEach(m => { if (isParent || m.by === S.me) [m.photoId, ...(m.photoIds||[])].filter(Boolean).forEach(id => blobIds.add(id)); });
       (S.stories||[]).forEach(st => { if (!isParent) return; [st.cover, st.refImg].filter(Boolean).forEach(i => blobIds.add(i)); (st.chapters||[]).forEach(ch => { if (ch.img) blobIds.add(ch.img); (ch.pages||[]).forEach(pg => pg.img && blobIds.add(pg.img)); }); });
-      for (const id of blobIds){ const path = `families/${fid}/photos/${id}`; let data = await PhotoDB.get(id, true); if (!data) continue; if (data.length > 900000) data = await shrinkImage(data, 1000, 0.7); if (data.length > 900000) data = await shrinkImage(data, 760, 0.6); if (data.length > 1000000) continue; const k = J({id, blob:true, h:data.length + data.slice(-24)}); if (!force && last[path] === k) continue; last[path] = k; batch.push({path, data:{id, blob:true, data}}); }
-      Object.keys(last).filter(p => p.startsWith(`families/${fid}/photos/`) && !S.photos.some(x => p.endsWith("/"+x.id)) && !blobIds.has(p.split("/").pop()) && !(last[p]||"").includes('"blob":true')).forEach(p => { delete last[p]; batch.push({path:p, del:true}); });
+      for (const id of blobIds){ const path = `families/${fid}/photos/${id}`; let data = await PhotoDB.get(id, true); if (!data) continue; if (data.length > 900000) data = await shrinkImage(data, 1000, 0.7); if (data.length > 900000) data = await shrinkImage(data, 760, 0.6); if (data.length > 1000000) continue; const k = J({id, blob:true, h:data.length + data.slice(-24)}); if (!force && last[path] === k) continue; const payload = await uploadPhotoPayload(id, data); last[path] = k; batch.push({path, data:{id, blob:true, ...payload}}); }
+      Object.keys(last).filter(p => p.startsWith(`families/${fid}/photos/`) && !S.photos.some(x => p.endsWith("/"+x.id)) && !blobIds.has(p.split("/").pop()) && !(last[p]||"").includes('"blob":true')).forEach(p => {
+        const pid = p.split("/").pop();
+        if (storage && !storageDisabled) ST.deleteObject(ST.ref(storage, `families/${fid}/photos/${pid}.jpg`)).catch(() => {});
+        storagePaths.delete(pid); delete last[p]; batch.push({path:p, del:true});
+      });
       // lots limités en nombre ET en poids (un commit dépasse vite 10 Mo avec des photos)
       const chunks = []; let cur = [], w = 0;
       for (const b of batch){ const sz = b.del ? 100 : (b.data?.data && typeof b.data.data === "string" ? b.data.data.length : J(b.data||{}).length) + 200; if (cur.length && (cur.length >= 400 || w + sz > 3e6)){ chunks.push(cur); cur = []; w = 0; } cur.push(b); w += sz; }
@@ -177,7 +267,7 @@ if (cfg && cfg.apiKey){
       if (mems.length) S.family.members = mems;
       const mine = S.family.members.find(m => m.uid === C.user.uid); if (mine) S.me = mine.id;
       if (d.shared){ S.settings.features = {...S.settings.features, ...d.shared.features}; if (d.shared.parental){ S.settings.parental.allow = {...S.settings.parental.allow, ...d.shared.parental.allow}; if (d.shared.parental.pin) S.settings.parental.pin = d.shared.parental.pin; } if (d.shared.appName && !S.settings.appNameLocal) S.settings.appName = d.shared.appName; if ("driveKeeper" in d.shared) S.settings.driveKeeper = d.shared.driveKeeper; if (Array.isArray(d.shared.threads)) S.settings.threads = d.shared.threads; }
-      if (role === "enfant" && mine) mine.role = "enfant";
+      if ((role === "enfant" || role === "gardien") && mine) mine.role = role;
       last[`families/${fid}`] = J({name:S.family.name||"", members:membersObj(), shared:sharedSettings(), roles:rolesObj(), photo:S.family.photo||null});
       applyRemote();
     }));
@@ -205,9 +295,16 @@ if (cfg && cfg.apiKey){
     unsubs.push(onSnapshot(collection(fam, "photos"), async qs => {
       for (const ch of qs.docChanges()){
         const d = ch.doc.data();
-        if (ch.type === "removed"){ if (!d.blob && d.date) S.photos = S.photos.filter(p => p.id !== d.id); continue; }
-        const {data, ...meta} = d; if (data) await PhotoDB.put(d.id, data);
-        if (d.blob || !d.date){ if (data) last[`families/${fid}/photos/${d.id}`] = J({id:d.id, blob:true, h:data.length + data.slice(-24)}); continue; }
+        if (ch.type === "removed"){ storagePaths.delete(d.id); if (!d.blob && d.date) S.photos = S.photos.filter(p => p.id !== d.id); continue; }
+        const {data, thumb, storagePath, ...meta} = d;
+        if (storagePath) storagePaths.set(d.id, storagePath);
+        if (data) await PhotoDB.put(d.id, data);
+        else if (thumb && !(await PhotoDB.get(d.id, true))) await PhotoDB.put(d.id, thumb);
+        if (d.blob || !d.date){
+          if (data) last[`families/${fid}/photos/${d.id}`] = J({id:d.id, blob:true, h:data.length + data.slice(-24)});
+          else if (storagePath) last[`families/${fid}/photos/${d.id}`] = J({id:d.id, blob:true, sp:storagePath});
+          continue;
+        }
         const i = S.photos.findIndex(p => p.id === d.id); if (i >= 0) S.photos[i] = meta; else S.photos.push(meta);
         last[`families/${fid}/photos/${d.id}`] = J(meta);
       }
@@ -245,17 +342,34 @@ if (cfg && cfg.apiKey){
     let got = 0; for (const id of ids){ if (!(await PhotoDB.get(id, true))){ if (await C.fetchPhoto(id)) got++; } }
     softRender(); return got;
   };
-  /* va chercher une image absente de cet appareil (souvenir d'un autre membre arrivé avant sa photo) */
+  /* va chercher une image absente de cet appareil (Storage d'abord, puis Firestore) */
   const phWait = new Map();
   C.fetchPhoto = async id => {
     if (!fid || !C.user || !id) return null;
     const miss = phWait.get(id); if (miss && typeof miss === "number" && Date.now() - miss < 45000) return null; if (miss && miss.then) return miss;
-    const pr = getDoc(doc(db, "families", fid, "photos", id)).then(async s => { const d = s.exists() ? s.data().data : null; if (d){ await PhotoDB.put(id, d); phWait.delete(id); return d; } phWait.set(id, Date.now()); return null; }).catch(() => { phWait.set(id, Date.now()); return null; });
+    const pr = (async () => {
+      const knownSp = storagePaths.get(id);
+      if (knownSp){
+        const fromSt = await downloadFromStorage(knownSp);
+        if (fromSt){ await PhotoDB.put(id, fromSt); phWait.delete(id); return fromSt; }
+      }
+      const s = await getDoc(doc(db, "families", fid, "photos", id));
+      if (!s.exists()){ phWait.set(id, Date.now()); return null; }
+      const d = s.data();
+      if (d.storagePath){
+        storagePaths.set(id, d.storagePath);
+        const fromSt = await downloadFromStorage(d.storagePath);
+        if (fromSt){ await PhotoDB.put(id, fromSt); phWait.delete(id); return fromSt; }
+      }
+      const img = d.data || d.thumb || null;
+      if (img){ await PhotoDB.put(id, img); phWait.delete(id); return img; }
+      phWait.set(id, Date.now()); return null;
+    })().catch(() => { phWait.set(id, Date.now()); return null; });
     phWait.set(id, pr); return pr;
   };
   C.joinFamily = async code => {
     const cs = await getDoc(doc(db, "codes", code.toUpperCase())); if (!cs.exists() || cs.data().kind !== "family") throw new Error(T("Code invalide"));
-    const {id, role:r, mid:target} = cs.data(), mid = target || "m_" + C.user.uid.slice(0,10), rr = r === "enfant" ? "enfant" : "parent";
+    const {id, role:r, mid:target} = cs.data(), mid = target || "m_" + C.user.uid.slice(0,10), rr = r === "enfant" ? "enfant" : r === "gardien" ? "gardien" : "parent";
     // un code lié à un profil existant (ex. l'enfant qui reçoit son propre accès) : on relie ce compte à ce profil
     const memberData = target ? {[`members.${mid}.uid`]:C.user.uid, [`members.${mid}.email`]:C.user.email||""}
       : {[`members.${mid}`]:{id:mid, uid:C.user.uid, name:C.user.displayName || (C.user.email||"").split("@")[0], email:C.user.email||"", role:rr, color:"sky", avatar:{kind:"auto"}}};

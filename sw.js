@@ -1,6 +1,6 @@
-// Cache hors ligne (build 0ac0b13c) : réseau d'abord, cache en secours.
-const CACHE = "tribe-0ac0b13c";
-const FILES = ["./","index.html","css/app.css?v=c9e021bc","manifest.webmanifest","icon-192.png","icon-512.png","firebase-config.js","js/app.bundle.js?v=a30d493d","js/cloud.js?v=72d13110"];
+// Cache hors ligne (build 71dce269) : réseau d'abord, cache en secours.
+const CACHE = "tribe-71dce269";
+const FILES = ["./","index.html","css/app.css?v=c9e021bc","manifest.webmanifest","icon-192.png","icon-512.png","firebase-config.js","js/app.bundle.js?v=bbd21bbc","js/cloud.js?v=60f414e8"];
 self.addEventListener("install", e => { e.waitUntil(caches.open(CACHE).then(c => c.addAll(FILES)).catch(()=>{})); self.skipWaiting(); });
 self.addEventListener("activate", e => { e.waitUntil(caches.keys().then(ks => Promise.all(ks.filter(k => k !== CACHE).map(k => caches.delete(k))))); self.clients.claim(); });
 self.addEventListener("fetch", e => {
